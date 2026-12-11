@@ -20,6 +20,10 @@ I due bot operano in parallelo su Railway come servizi indipendenti con regime g
 
 Se Bybit rifiuta l'impostazione dello stop o il fill supera lo stop previsto, il bot richiede una chiusura di emergenza e mantiene la posizione monitorata finché Bybit non ne conferma la chiusura. Se la richiesta fallisce viene inviato un avviso Telegram.
 
+All'avvio i bot recuperano tutte le pagine delle posizioni Bybit prima di consentire nuovi ingressi. Se il recupero fallisce, avvisano su Telegram e riprovano; finché non riesce, anche la gestione locale delle posizioni resta ferma. Se una posizione recuperata non ha stop e Bybit rifiuta di impostarlo, viene richiesta una chiusura di emergenza.
+
+Gli ordini di ingresso includono uno stop su Bybit e un identificativo del bot. Un'esecuzione parziale fa richiedere la cancellazione del residuo; il fallback market parte solo dopo la conferma dello stato finale senza fill. Se lo stato resta incerto, il bot avvisa e sospende nuovi ingressi finché non è verificabile. Al riavvio annulla e riconcilia gli ordini di ingresso ancora aperti con il proprio identificativo, senza toccare quelli manuali. Un fill confermato viene registrato solo dopo aver verificato quantità e prezzo della posizione.
+
 ### Variabili d ambiente (identiche per entrambi i servizi)
 
 | Variabile | Descrizione |

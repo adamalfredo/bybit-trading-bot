@@ -73,4 +73,5 @@ def test_bot_rejects_order_when_trading_margin_is_zero(
     })
     monkeypatch.setattr(bot, "get_usdt_balance", lambda: 0.0)
 
-    assert getattr(bot, market_function)("BTCUSDT", 10.0) is None
+    stop_price = 95.0 if market_function == "market_long" else 105.0
+    assert getattr(bot, market_function)("BTCUSDT", 10.0, stop_price) is None

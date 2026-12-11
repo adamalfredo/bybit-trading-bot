@@ -45,6 +45,7 @@ from urllib3.util.retry import Retry
 
 from strategy_gate import order_notional_for_risk, should_allow_live_trading
 from live_mean_reversion import get_mean_reversion_signal, load_live_config
+from entry_execution import execute_entry, last_entry_execution_time, recover_open_entries
 
 # ── ENV VARS ──────────────────────────────────────────────────────────────────
 TELEGRAM_TOKEN     = os.getenv("TELEGRAM_TOKEN")
@@ -208,7 +209,7 @@ _used_signal_keys: set = set()
 SESSION = requests.Session()
 _retry  = Retry(total=3, backoff_factor=0.5,
                 status_forcelist=[429, 500, 502, 503, 504],
-                allowed_methods=["GET", "POST"])
+                allowed_methods=["GET"])
 SESSION.mount("https://", HTTPAdapter(max_retries=_retry, pool_maxsize=30))
 
 
@@ -1087,10 +1088,8 @@ def set_position_stoploss_short(symbol: str, sl_price: float) -> bool:
     """
     cur = get_last_price(symbol)
     if cur and sl_price <= cur:
-        # Fail-safe: se lo SL calcolato è finito sotto/al prezzo corrente
-        # (slippage o drift), riallinealo appena sopra il mercato.
-        sl_price = cur * 1.001
-        log(f"[SL] {symbol} riallineato sopra mercato: {sl_price:.6f}")
+        log(f"[SL] {symbol} stop già superato; non viene spostato")
+        return False
     info     = get_instrument_info(symbol)
     # Ceiling: arrotonda al tick superiore (SL short deve stare SOPRA)
     stop_str = format_price_ceil(sl_price, info.get("price_step", 0.01))
@@ -1165,8 +1164,8 @@ def close_invalid_fill(symbol: str, qty: float, entry_price: float, stop_price: 
     })
     add_open(symbol)
     log(f"[ENTRY] {symbol} SHORT 🚨 r_dist non valido dopo fill reale — chiusura di sicurezza")
-    notify_telegram(f"🚨 SHORT {symbol}: fill oltre lo stop previsto; verifica immediata")
     close_unprotected_position(symbol, qty)
+    notify_telegram(f"🚨 SHORT {symbol}: fill oltre lo stop previsto; verifica immediata")
 
 
 def place_tp_limit_short(symbol: str, qty: float, tp_price: float) -> str:
@@ -1216,6 +1215,9 @@ def cancel_order(symbol: str, order_id: str) -> None:
 
 def get_entry_time_from_orders(symbol: str) -> float:
     """Orario dell'ultimo ordine di apertura SHORT eseguito: evita il reset del time stop al restart."""
+    execution_time = last_entry_execution_time(symbol, "Sell", "PB-S-", _bybit_signed_get, log)
+    if execution_time is not None:
+        return execution_time
     try:
         data = _bybit_signed_get("/v5/order/history",
                                  {"category": "linear", "limit": "50",
@@ -1228,8 +1230,9 @@ def get_entry_time_from_orders(symbol: str) -> float:
         ]
         if times and max(times) > 0:
             return max(times) / 1000.0
-    except Exception:
-        pass
+    except Exception as exc:
+        log(f"[SYNC] {symbol} errore storico ordini: {exc}")
+    log(f"[SYNC] {symbol} orario ingresso non trovato; time-stop riparte dal riavvio")
     return time.time()
 
 
@@ -1244,7 +1247,7 @@ def set_leverage(symbol: str) -> None:
         pass
 
 
-def market_short(symbol: str, usdt_amount: float) -> Optional[float]:
+def market_short(symbol: str, usdt_amount: float, stop_price: float) -> Optional[tuple[float, float]]:
     """
     Apre una posizione short (Sell).
     Primo tentativo: Limit PostOnly all'ask (maker → fee negativa su Bybit).
@@ -1270,75 +1273,17 @@ def market_short(symbol: str, usdt_amount: float) -> Optional[float]:
     if float(qty_aligned) < min_qty:
         qty_aligned = Decimal(str(min_qty))
 
-    # Limit PostOnly all'ask (maker sell)
     ask = get_ask_price(symbol) or 0.0
-    if ask > 0:
-        ask_str = format_price_ceil(ask, info.get("price_step", 0.01))
-        qty_str = _format_qty_with_step(float(qty_aligned), qty_step)
-        if float(qty_str) > 0:
-            body = {"category": "linear", "symbol": symbol,
-                    "side": "Sell", "orderType": "Limit",
-                    "timeInForce": "PostOnly",
-                    "qty": qty_str, "price": ask_str,
-                    "positionIdx": SHORT_IDX}
-            try:
-                data = _bybit_signed_post("/v5/order/create", body).json()
-                if data.get("retCode") == 0:
-                    order_id = data.get("result", {}).get("orderId", "")
-                    for _ in range(6):
-                        time.sleep(0.5)
-                        filled = get_open_short_qty(symbol)
-                        if filled and filled > 0:
-                            return filled
-                    if order_id:
-                        try:
-                            _bybit_signed_post("/v5/order/cancel",
-                                               {"category": "linear",
-                                                "symbol": symbol,
-                                                "orderId": order_id})
-                        except Exception:
-                            pass
-                        # Il limit può essere stato eseguito tra l'ultimo check e il cancel.
-                        time.sleep(0.5)
-                        filled = get_open_short_qty(symbol)
-                        if filled and filled > 0:
-                            return filled
-            except Exception:
-                pass
-
-    # Fallback market
-    for _ in range(3):
-        qty_str = _format_qty_with_step(float(qty_aligned), qty_step)
-        if float(qty_str) <= 0:
-            return None
-        body = {"category": "linear", "symbol": symbol,
-                "side": "Sell", "orderType": "Market",
-                "qty": qty_str, "positionIdx": SHORT_IDX}
-        data = _bybit_signed_post("/v5/order/create", body).json()
-        if data.get("retCode") == 0:
-            return float(qty_str)
-        ret = data.get("retCode")
-        if ret == 110007:
-            tlog(f"bal_err:{symbol}",
-                 f"[SHORT] saldo insufficiente per {symbol}", 300)
-            break
-        if ret == 170137:
-            with _instr_lock:
-                _instrument_cache.pop(symbol, None)
-            info      = get_instrument_info(symbol)
-            qty_step  = float(info.get("qty_step", qty_step))
-            step_dec  = Decimal(str(qty_step))
-            qty_aligned = (qty_aligned // step_dec) * step_dec
-            continue
-        if ret in (110125, 110126):
-            blocked_symbols.add(symbol)
-            tlog(f"short_blocked:{symbol}",
-                 f"[SHORT] {symbol} esclusa dai prossimi scan: {data.get('retMsg')}", 3600)
-            break
-        tlog(f"short_err:{symbol}:{ret}",
-             f"[SHORT] retCode={ret} {data.get('retMsg')}", 300)
-        break
-    return None
+    qty_str = _format_qty_with_step(float(qty_aligned), qty_step)
+    if float(qty_str) <= 0:
+        return None
+    return execute_entry(
+        symbol=symbol, side="Sell", position_idx=SHORT_IDX, prefix="PB-S-",
+        qty=qty_str, stop=format_price_ceil(stop_price, info.get("price_step", 0.01)),
+        limit_price=format_price_ceil(ask, info.get("price_step", 0.01)) if ask > 0 else "",
+        get=_bybit_signed_get, post=_bybit_signed_post, sleep=time.sleep,
+        log=log, notify=notify_telegram,
+    )
 
 
 # ── TRAILING WORKER (SHORT) ───────────────────────────────────────────────────
@@ -1459,7 +1404,9 @@ def trailing_worker() -> None:
                 if floor_price == float("inf") and trail_price == float("inf"):
                     continue
 
-                new_sl_cand = min(floor_price, trail_price)
+                new_sl_cand = float(format_price_ceil(
+                    min(floor_price, trail_price),
+                    get_instrument_info(symbol).get("price_step", 0.01)))
                 current_sl  = float(entry.get("sl_price", float("inf")))
 
                 # Aggiorna solo se: SL scende (<) e rimane almeno 0.1% sopra prezzo
@@ -1588,7 +1535,9 @@ def sl_watchdog() -> None:
                     sl_price = ep + rd   # per short: SL sopra entry
                 cur = get_last_price(symbol)
                 if cur and sl_price <= cur:
-                    sl_price = cur * 1.03   # fallback: 3% sopra
+                    log(f"[SL-WATCH] SHORT {symbol} stop superato — chiusura di sicurezza")
+                    close_unprotected_position(symbol, qty)
+                    continue
                 ok = set_position_stoploss_short(symbol, sl_price)
                 if not ok:
                     notify_telegram(
@@ -1600,7 +1549,7 @@ def sl_watchdog() -> None:
 
 
 # ── SYNC POSIZIONI ALL'AVVIO ──────────────────────────────────────────────────
-def sync_positions_from_wallet() -> None:
+def sync_positions_from_wallet() -> bool:
     """
     Al restart, recupera le posizioni short aperte da Bybit.
     Rispetta lo SL già impostato (non lo sovrascrive mai).
@@ -1608,14 +1557,44 @@ def sync_positions_from_wallet() -> None:
     """
     log("[SYNC] Scansione posizioni SHORT aperte...")
     try:
-        resp     = _bybit_signed_get("/v5/position/list",
-                                     {"category": "linear", "settleCoin": "USDT"})
-        data     = resp.json()
-        pos_list = (data.get("result", {}).get("list", [])
-                    if data.get("retCode") == 0 else [])
+        pos_list = []
+        cursor = ""
+        seen_cursors = set()
+        while True:
+            params = {"category": "linear", "settleCoin": "USDT"}
+            if cursor:
+                params["cursor"] = cursor
+            data = _bybit_signed_get("/v5/position/list", params).json()
+            if data.get("retCode") != 0:
+                log(f"[SYNC] Bybit rifiuta la scansione: {data.get('retCode')} {data.get('retMsg')}")
+                return False
+            result = data.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+                log("[SYNC] risposta posizioni non valida")
+                return False
+            pos_list.extend(result["list"])
+            cursor = result.get("nextPageCursor") or ""
+            if not cursor:
+                break
+            if cursor in seen_cursors:
+                log("[SYNC] cursore posizioni ripetuto")
+                return False
+            seen_cursors.add(cursor)
     except Exception as e:
         log(f"[SYNC] errore: {e}")
-        pos_list = []
+        return False
+
+    try:
+        for pos in pos_list:
+            if pos.get("side") == "Sell" and float(pos.get("size", 0) or 0) > 0:
+                if not pos.get("symbol") or float(pos.get("avgPrice") or pos.get("entryPrice") or 0) <= 0:
+                    log("[SYNC] posizione SHORT aperta senza simbolo o prezzo di ingresso")
+                    return False
+                float(pos.get("stopLoss") or 0)
+                float(pos.get("trailingStop") or 0)
+    except (AttributeError, TypeError, ValueError) as e:
+        log(f"[SYNC] dati posizione non validi: {e}")
+        return False
 
     trovate = 0
     for pos in pos_list:
@@ -1708,15 +1687,19 @@ def sync_positions_from_wallet() -> None:
         })
         add_open(symbol)
         if set_sl_on_bybit:
-            set_position_stoploss_short(symbol, sl_price)
-            log(f"[SYNC] SHORT: {symbol} qty={qty} entry={entry_price:.4f} "
-                f"SL={sl_price:.4f} (impostato) trail={'SI' if trailing_active else 'NO'}")
+            if set_position_stoploss_short(symbol, sl_price):
+                log(f"[SYNC] SHORT: {symbol} qty={qty} entry={entry_price:.4f} "
+                    f"SL={sl_price:.4f} (impostato) trail={'SI' if trailing_active else 'NO'}")
+            else:
+                log(f"[SYNC] SHORT: {symbol} SL non impostato — chiusura di sicurezza")
+                close_unprotected_position(symbol, qty)
         else:
             log(f"[SYNC] SHORT: {symbol} qty={qty} entry={entry_price:.4f} "
                 f"SL={sl_price:.4f} (da Bybit) trail={'SI' if trailing_active else 'NO'}")
         trovate += 1
 
     log(f"[SYNC] {trovate} posizioni SHORT recuperate")
+    return True
 
 
 # ── CIRCUIT BREAKER ───────────────────────────────────────────────────────────
@@ -1973,9 +1956,16 @@ def main_loop() -> None:
             if (open_risk_usdt + risk_usdt) > equity * MAX_TOTAL_OPEN_RISK_PCT:
                 reject_stats_scan["portfolio_risk_cap"] = reject_stats_scan.get("portfolio_risk_cap", 0) + 1
                 continue
-            r_dist    = signal["r_dist"]
             entry_px  = signal["entry_price"]
             instrument = get_instrument_info(sym)
+            signal["sl_price"] = float(format_price_ceil(
+                signal["sl_price"], instrument.get("price_step", 0.01)))
+            r_dist = signal["sl_price"] - entry_px
+            if signal["sl_price"] <= 0 or r_dist <= 0:
+                reject_stats_scan["invalid_stop_tick"] = reject_stats_scan.get("invalid_stop_tick", 0) + 1
+                continue
+            signal["r_dist"] = r_dist
+            signal["sl_pct"] = r_dist / entry_px * 100
             min_notional = max(
                 5.5,
                 float(instrument.get("min_order_amt", 5.0)),
@@ -1997,16 +1987,11 @@ def main_loop() -> None:
 
             _used_signal_keys.add(signal_key)
             set_leverage(sym)
-            qty = market_short(sym, usdt_val)
-            if not qty or qty <= 0:
+            fill = market_short(sym, usdt_val, signal["sl_price"])
+            if not fill:
                 log(f"[ENTRY] {sym} SHORT — ordine fallito")
                 continue
-
-            actual_qty, actual_entry_px = get_open_short_fill(sym)
-            if actual_qty > 0:
-                qty = actual_qty
-            if actual_entry_px > 0:
-                entry_px = actual_entry_px
+            qty, entry_px = fill
 
             actual_r_dist = signal["sl_price"] - entry_px
             if actual_r_dist <= 0:
@@ -2117,7 +2102,15 @@ if __name__ == "__main__":
         f"Equity: {equity0:.2f} USDT"
     )
 
-    sync_positions_from_wallet()
+    sync_alerted = False
+    while not (recover_open_entries(
+            side="Sell", position_idx=SHORT_IDX, prefix="PB-S-",
+            get=_bybit_signed_get, post=_bybit_signed_post, sleep=time.sleep,
+            log=log, notify=notify_telegram) and sync_positions_from_wallet()):
+        if not sync_alerted:
+            notify_telegram("🚨 SHORT: recupero posizioni fallito; nuovi ingressi bloccati, riprovo.")
+            sync_alerted = True
+        time.sleep(10)
     _update_btc_regime()
 
     threading.Thread(target=trailing_worker, daemon=True).start()
