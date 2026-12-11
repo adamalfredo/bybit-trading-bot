@@ -1082,7 +1082,7 @@ def set_position_stoploss_long(symbol: str, sl_price: float) -> bool:
         data = _bybit_signed_post("/v5/position/trading-stop", body).json()
         ret  = data.get("retCode")
         if ret == 0:             return True
-        if ret in (34040, 10001): return True
+        if ret == 34040:          return True
         log(f"[SL] {symbol} FAIL retCode={ret} {data.get('retMsg')}")
         return False
     except Exception as e:
@@ -1141,6 +1141,28 @@ def market_close_partial(symbol: str, qty: float) -> bool:
     except Exception as e:
         log(f"[PARTIAL-TP] {symbol} exc: {e}")
         return False
+
+
+def close_unprotected_position(symbol: str, qty: float) -> bool:
+    requested = market_close_partial(symbol, qty)
+    if requested:
+        log(f"[ENTRY] {symbol} chiusura di sicurezza richiesta — attesa conferma Bybit")
+    else:
+        log(f"[ENTRY] {symbol} 🚨 chiusura di sicurezza fallita — posizione ancora monitorata")
+        notify_telegram(f"🚨 {symbol}: SL non impostato e chiusura fallita. VERIFICA MANUALE IMMEDIATA")
+    return requested
+
+
+def close_invalid_fill(symbol: str, qty: float, entry_price: float, stop_price: float) -> None:
+    set_position(symbol, {
+        "entry_price": entry_price, "sl_price": stop_price,
+        "r_dist": 0.0, "orig_r_dist": 0.0,
+        "qty": qty, "entry_time": time.time(),
+    })
+    add_open(symbol)
+    log(f"[ENTRY] {symbol} 🚨 r_dist non valido dopo fill reale — chiusura di sicurezza")
+    notify_telegram(f"🚨 LONG {symbol}: fill oltre lo stop previsto; verifica immediata")
+    close_unprotected_position(symbol, qty)
 
 
 def place_tp_limit_long(symbol: str, qty: float, tp_price: float) -> str:
@@ -1990,7 +2012,7 @@ def main_loop() -> None:
 
             actual_r_dist = entry_px - signal["sl_price"]
             if actual_r_dist <= 0:
-                log(f"[ENTRY] {sym} — r_dist non valido dopo fill reale")
+                close_invalid_fill(sym, qty, entry_px, signal["sl_price"])
                 continue
 
             # Salva stato e imposta SL
@@ -2015,10 +2037,7 @@ def main_loop() -> None:
             sl_ok = set_position_stoploss_long(sym, sl_price)
             if not sl_ok:
                 log(f"[ENTRY] {sym} ⚠️ SL non impostato — chiusura di sicurezza")
-                market_close_partial(sym, qty)
-                discard_open(sym)
-                with _state_lock:
-                    position_data.pop(sym, None)
+                close_unprotected_position(sym, qty)
                 continue
 
             if MEAN_REV_MODE:

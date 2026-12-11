@@ -18,6 +18,8 @@ I due bot operano in parallelo su Railway come servizi indipendenti con regime g
 - **Build command:** pip install -r requirements.txt
 - **Start command:** python main-short-pullback.py
 
+Se Bybit rifiuta l'impostazione dello stop o il fill supera lo stop previsto, il bot richiede una chiusura di emergenza e mantiene la posizione monitorata finché Bybit non ne conferma la chiusura. Se la richiesta fallisce viene inviato un avviso Telegram.
+
 ### Variabili d ambiente (identiche per entrambi i servizi)
 
 | Variabile | Descrizione |
