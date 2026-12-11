@@ -1,10 +1,10 @@
-# Bybit Trading Bot - EMA20 Pullback
+# Bybit Trading Bot
 
 Sistema dual-bot per trading di futures Bybit in modalita hedge:
-- **Bot LONG** (main-pullback.py): EMA20(4h) pullback su coin in uptrend daily
-- **Bot SHORT** (main-short-pullback.py): EMA20(4h) bounce rejection su coin in downtrend daily
+- **Bot LONG** (main-pullback.py): breakout 4h con filtro daily e trailing ATR per default
+- **Bot SHORT** (main-short-pullback.py): strategia esistente, non modificata dal breakout LONG
 
-I due bot operano in parallelo su Railway come servizi indipendenti con regime gate automatico basato su BTC.
+I due bot operano in parallelo su Railway come servizi indipendenti.
 
 ---
 
@@ -41,7 +41,30 @@ Gli ordini di ingresso includono uno stop su Bybit e un identificativo del bot. 
 
 ## Strategia
 
-### Logica comune (LONG e SHORT sono speculari)
+### LONG breakout (default)
+
+Il LONG cerca la rottura del massimo delle 20 candele 4h precedenti, con
+close > EMA20 > EMA50 e RSI tra 55 e 78. Il close daily precedente deve
+essere sopra EMA50, con EMA50 crescente rispetto a cinque giorni prima.
+Il segnale deve riferirsi all'ultima candela 4h chiusa; dati daily non aggiornati
+impediscono l'ingresso. Il prezzo live deve rispettare il limite di drift di 0,25R.
+
+Lo stop iniziale e il minimo delle ultime 20 candele 4h, meno 1 ATR.
+Dopo una chiusura ad almeno 1R, il trailing segue il massimo raggiunto meno
+2 ATR, senza abbassare lo stop. Il bot richiede la chiusura dopo 24 candele 4h;
+non imposta un take profit fisso o parziale per il breakout. Restano attivi
+i limiti di rischio e lo stop su Bybit. Il trailing dipende dal bot e dai dati
+di mercato disponibili; lo stop su Bybit resta la protezione in caso di problemi.
+I risultati storici sono esplorativi e non garantiscono profitti futuri.
+
+Per tornare alla mean reversion LONG impostare `LIVE_STRATEGY_MODE=mean_reversion`
+nel solo servizio LONG. `LONG_ENTRIES_ENABLED=true` abilita nuovi ingressi; se
+non impostata, gli ingressi LONG sono in pausa. La strategia SHORT non cambia.
+
+### Pullback legacy
+
+Le descrizioni seguenti si riferiscono alla logica pullback legacy, non al
+breakout LONG predefinito.
 
 **Filtro daily** - seleziona sole coin con trend strutturale confermato:
 - LONG: close > EMA50 + slope positiva + max 20% sopra EMA50
@@ -116,7 +139,8 @@ Vedere Roadmap.md per le migliorie segnali pendenti (da valutare dopo 20+ trade 
 
 ## Runner operativo (best strategy v2)
 
-La nuova strategia è implementata nei due entrypoint live e `mean_reversion` è il default. Per tornare temporaneamente al motore precedente, impostare `LIVE_STRATEGY_MODE=pullback`.
+Il LONG usa `breakout` per default; il servizio SHORT mantiene il proprio default.
+Per selezionare la mean reversion sul LONG impostare `LIVE_STRATEGY_MODE=mean_reversion`.
 
 Per eseguire un dry run paper-ready con la configurazione vincente salvata in best_strategy_v2.json:
 

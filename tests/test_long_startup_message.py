@@ -13,6 +13,7 @@ def load_long_bot():
 def test_mean_reversion_startup_message_matches_live_exits_and_pause(monkeypatch):
     bot = load_long_bot()
     monkeypatch.setattr(bot, "MEAN_REV_MODE", True)
+    monkeypatch.setattr(bot, "BREAKOUT_MODE", False)
     monkeypatch.setattr(bot, "LONG_ENTRIES_ENABLED", False)
     monkeypatch.setattr(bot, "load_live_config", lambda: {
         "target_r_multiple": 1.1,
@@ -27,3 +28,16 @@ def test_mean_reversion_startup_message_matches_live_exits_and_pause(monkeypatch
     assert "Nuovi ingressi: IN PAUSA" in message
     assert "Ratchet floor fissi" not in message
     assert "Partial 50%" not in message
+
+
+def test_breakout_startup_message_describes_live_exits(monkeypatch):
+    bot = load_long_bot()
+    monkeypatch.setattr(bot, "BREAKOUT_MODE", True)
+    monkeypatch.setattr(bot, "LONG_ENTRIES_ENABLED", True)
+
+    message = bot.startup_status_message(31.5)
+
+    assert "BREAKOUT LONG 4H" in message
+    assert "trailing 2 ATR dopo 1R" in message
+    assert "time-stop 24 barre" in message
+    assert "Nuovi ingressi: ATTIVI" in message

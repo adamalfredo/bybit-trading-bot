@@ -42,6 +42,11 @@ from urllib3.util.retry import Retry
 from strategy_gate import order_notional_for_risk, should_allow_live_trading
 from live_mean_reversion import get_mean_reversion_signal, load_live_config
 from entry_execution import execute_entry, last_entry_execution_time, recover_open_entries
+from live_long_breakout import (
+    BREAKOUT_PREFIX, MAX_HOLD_BARS as BREAKOUT_MAX_HOLD_BARS,
+    breakout_prefix, evaluate_breakout_exit, get_breakout_signal,
+    initial_stop_from_link, last_long_bot_execution, signal_already_executed, signal_is_current,
+)
 
 # ── ENV VARS ──────────────────────────────────────────────────────────────────
 TELEGRAM_TOKEN     = os.getenv("TELEGRAM_TOKEN")
@@ -59,8 +64,10 @@ MAX_OPEN_POSITIONS = 3
 MARGIN_USE_PCT     = 0.30
 ORDER_USDT_MAX     = float(os.getenv("ORDER_USDT_MAX", "1000"))
 MAX_TOTAL_OPEN_RISK_PCT = float(os.getenv("MAX_TOTAL_OPEN_RISK_PCT", "0.06"))
-LIVE_STRATEGY_MODE = os.getenv("LIVE_STRATEGY_MODE", "mean_reversion").lower()
+LIVE_STRATEGY_MODE = os.getenv("LIVE_STRATEGY_MODE", "breakout").lower()
 MEAN_REV_MODE      = LIVE_STRATEGY_MODE == "mean_reversion"
+BREAKOUT_MODE      = LIVE_STRATEGY_MODE == "breakout"
+FOUR_HOUR_MODE     = MEAN_REV_MODE or BREAKOUT_MODE
 LONG_ENTRIES_ENABLED = os.getenv("LONG_ENTRIES_ENABLED", "false").lower() == "true"
 
 # Esecuzione mean-reversion allineata al backtest (entry ~ open della candela 4h successiva)
@@ -231,6 +238,15 @@ def notify_telegram(msg: str) -> None:
 
 
 def startup_status_message(equity: float) -> str:
+    if BREAKOUT_MODE:
+        return (
+            "BREAKOUT LONG 4H BOT AVVIATO\n"
+            "Segnale: breakout massimo 20 barre, RSI 55-78 e regime daily della coin\n"
+            "Exit: SL iniziale 20 barre - 1 ATR; trailing 2 ATR dopo 1R; time-stop 24 barre\n"
+            f"Nuovi ingressi: {'ATTIVI' if LONG_ENTRIES_ENABLED else 'IN PAUSA'}\n"
+            f"Scan ogni 4h | Leva {DEFAULT_LEVERAGE}x | Risk {RISK_PCT*100:.1f}%\n"
+            f"Equity: {equity:.2f} USDT"
+        )
     if MEAN_REV_MODE:
         config = load_live_config()
         return (
@@ -538,6 +554,9 @@ def get_total_equity() -> float:
 
 def evaluate_live_strategy_gate() -> tuple[bool, dict]:
     """Controlla che la strategia attuale abbia davvero edge prima di aprire nuovi trade."""
+    if BREAKOUT_MODE:
+        tlog("breakout_gate", "[GATE] breakout selezionato: risultati storici esplorativi, profitto non garantito", 3600)
+        return True, {"source": "breakout_selected"}
     if LIVE_STRATEGY_MODE == "mean_reversion":
         try:
             payload = json.loads(Path(__file__).with_name("best_strategy_v2.json").read_text(encoding="utf-8"))
@@ -761,7 +780,7 @@ def scan_universe(*, include_open_positions: bool = False, include_blocked: bool
             continue
         candidates.append({"symbol": sym, "vol24h": vol24h, "chg24h": chg24h})
 
-    if LIVE_STRATEGY_MODE == "mean_reversion":
+    if FOUR_HOUR_MODE:
         candidates.sort(key=lambda x: x["vol24h"], reverse=True)
     else:
         # Top gainers prima, poi volume per spezzare i pari-merito.
@@ -891,6 +910,13 @@ def _compute_long_adaptive_thresholds(
 # ── SIGNAL CHECK 1h (ANTICIPAZIONE BREAKOUT) ─────────────────────────────────
 def check_entry_signal(symbol: str, reject_stats: Optional[dict] = None, rank: int = 99) -> Optional[dict]:
     """Entry LONG di anticipazione con soglie adattive su breakout 1h."""
+    if BREAKOUT_MODE:
+        diagnostics: dict = {}
+        signal = get_breakout_signal(symbol, fetch_klines, diagnostics)
+        if signal is None and reject_stats is not None:
+            reason = str(diagnostics.get("reason", "breakout_not_confirmed"))
+            reject_stats[reason] = reject_stats.get(reason, 0) + 1
+        return signal
     if LIVE_STRATEGY_MODE == "mean_reversion":
         signal = get_mean_reversion_signal(symbol, "long", fetch_klines)
         if signal is None and reject_stats is not None:
@@ -1269,7 +1295,8 @@ def market_long(symbol: str, usdt_amount: float, stop_price: float) -> Optional[
     if float(qty_str) <= 0:
         return None
     return execute_entry(
-        symbol=symbol, side="Buy", position_idx=LONG_IDX, prefix="PB-L-",
+        symbol=symbol, side="Buy", position_idx=LONG_IDX,
+        prefix=breakout_prefix(format_price_bybit(stop_price, info.get("price_step", 0.01))) if BREAKOUT_MODE else "PB-L-",
         qty=qty_str, stop=format_price_bybit(stop_price, info.get("price_step", 0.01)),
         limit_price=format_price_bybit(bid, info.get("price_step", 0.01)) if bid > 0 else "",
         get=_bybit_signed_get, post=_bybit_signed_post, sleep=time.sleep,
@@ -1278,6 +1305,59 @@ def market_long(symbol: str, usdt_amount: float, stop_price: float) -> Optional[
 
 
 # ── TRAILING WORKER ───────────────────────────────────────────────────────────
+def manage_breakout_position(symbol: str, entry: dict, exchange_qty: float, price_now: float) -> None:
+    entry_time = float(entry["entry_time"])
+    now = time.time()
+    deadline = (int(entry_time // BAR_SEC) + BREAKOUT_MAX_HOLD_BARS) * BAR_SEC
+    reason = "time_stop" if now >= deadline else ""
+    target_stop = 0.0
+    if not reason:
+        candles = fetch_klines(symbol, interval="240", limit=120)
+        try:
+            if candles is None:
+                raise ValueError("candele 4h non disponibili")
+            reason, target_stop = evaluate_breakout_exit(
+                candles, entry_time, float(entry["entry_price"]), float(entry["initial_stop"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            tlog(f"breakout_exit_error:{symbol}", f"[BREAKOUT] {symbol} gestione uscita sospesa: {exc}", 300)
+            if not entry.get("breakout_data_alert"):
+                notify_telegram(f"🚨 LONG {symbol}: dati breakout incompleti; SL Bybit resta attivo. Verifica.")
+                entry["breakout_data_alert"] = True
+                set_position(symbol, entry)
+            return
+        entry["breakout_data_alert"] = False
+
+    if reason == "hold" and target_stop > float(entry.get("sl_price", 0) or 0):
+        target_stop = float(format_price_bybit(
+            target_stop, get_instrument_info(symbol).get("price_step", 0.01)))
+        if target_stop >= price_now:
+            reason = "trail_crossed"
+        elif target_stop > float(entry.get("sl_price", 0) or 0):
+            if set_position_stoploss_long(symbol, target_stop):
+                entry["sl_price"] = target_stop
+                set_position(symbol, entry)
+                log(f"[BREAKOUT] {symbol} SL trailing aggiornato a {target_stop:.6f}")
+            else:
+                log(f"[BREAKOUT] {symbol} aggiornamento trailing fallito; SL precedente conservato")
+                notify_telegram(f"🚨 LONG {symbol}: aggiornamento trailing fallito; verifica SL Bybit.")
+
+    if reason not in ("stop", "time_stop", "trail_crossed"):
+        return
+    if now - float(entry.get("exit_requested_at", 0) or 0) < TRAIL_SLEEP_SEC:
+        return
+    qty = exchange_qty if exchange_qty > 0 else float(entry.get("qty", 0) or 0)
+    if qty <= 0:
+        log(f"[BREAKOUT] {symbol} quantità non valida per uscita {reason}")
+        return
+    entry["exit_requested_at"] = now
+    set_position(symbol, entry)
+    if market_close_partial(symbol, qty):
+        log(f"[BREAKOUT] {symbol} richiesta uscita {reason}; attesa conferma Bybit")
+    else:
+        log(f"[BREAKOUT] {symbol} uscita {reason} fallita; posizione ancora monitorata")
+        notify_telegram(f"🚨 LONG {symbol}: uscita breakout {reason} fallita. Verifica immediata.")
+
+
 def trailing_worker() -> None:
     """
     SL management: ratchet floor fissi + ATR trail dal massimo.
@@ -1321,7 +1401,12 @@ def trailing_worker() -> None:
                 if entry_price <= 0:
                     continue
 
-                if MEAN_REV_MODE:
+                if entry.get("strategy_mode") == "breakout":
+                    manage_breakout_position(symbol, entry, ex_qty, price_now)
+                    continue
+
+                if entry.get("strategy_mode") == "mean_reversion" or (
+                        "strategy_mode" not in entry and MEAN_REV_MODE):
                     # Uscite identiche al backtest: SL, TP limit a 1.1R, time stop a max_hold_bars.
                     cur_qty = ex_qty if ex_qty > 0 else float(entry.get("qty", 0))
                     target  = float(entry.get("target_price", 0) or 0)
@@ -1586,6 +1671,20 @@ def sync_positions_from_wallet() -> bool:
         if entry_price <= 0:
             continue
 
+        try:
+            execution = last_long_bot_execution(symbol, _bybit_signed_get)
+            strategy_mode = ("breakout" if execution and execution[0].startswith(BREAKOUT_PREFIX)
+                             else "mean_reversion")
+            initial_breakout_stop = initial_stop_from_link(execution[0]) if strategy_mode == "breakout" and execution else 0.0
+        except Exception as exc:
+            log(f"[SYNC] {symbol}: recupero strategia fallito: {exc}")
+            return False
+        entry_time = execution[1] if execution else get_entry_time_from_orders(symbol)
+        if strategy_mode == "breakout" and initial_breakout_stop >= entry_price:
+            close_invalid_fill(symbol, qty, entry_price, initial_breakout_stop)
+            trovate += 1
+            continue
+
         # Leggi lo SL già impostato su Bybit — non ricalcolarlo mai
         # Ricalcolarlo causerebbe SL più larghi ad ogni restart
         sl_from_bybit   = float(pos.get("stopLoss") or 0)
@@ -1639,6 +1738,12 @@ def sync_positions_from_wallet() -> bool:
             breakeven_active = False
             set_sl_on_bybit = True
 
+        if strategy_mode == "breakout":
+            orig_r_dist = entry_price - initial_breakout_stop
+            r_dist = orig_r_dist
+            sl_price = sl_from_bybit if sl_from_bybit > 0 else initial_breakout_stop
+            set_sl_on_bybit = sl_from_bybit <= 0
+
         # Se trailing già attivo su Bybit, anche breakeven è certamente passato
         if trailing_active:
             breakeven_active = True
@@ -1657,14 +1762,16 @@ def sync_positions_from_wallet() -> bool:
 
         set_position(symbol, {
             "entry_price":       entry_price,
+            "strategy_mode":     strategy_mode,
+            "initial_stop":      initial_breakout_stop if strategy_mode == "breakout" else sl_price,
             "sl_price":          sl_price,
             "r_dist":            r_dist,
             "orig_r_dist":       orig_r_dist,
-            "target_price":      entry_price + float(load_live_config()["target_r_multiple"]) * orig_r_dist if LIVE_STRATEGY_MODE == "mean_reversion" else 0.0,
-            "max_hold_bars":     int(load_live_config()["max_hold_bars"]) if MEAN_REV_MODE else 0,
-            "tp_order_id":       find_tp_order_long(symbol) if MEAN_REV_MODE else "",
+            "target_price":      entry_price + float(load_live_config()["target_r_multiple"]) * orig_r_dist if strategy_mode == "mean_reversion" else 0.0,
+            "max_hold_bars":     int(load_live_config()["max_hold_bars"]) if strategy_mode == "mean_reversion" else BREAKOUT_MAX_HOLD_BARS,
+            "tp_order_id":       find_tp_order_long(symbol) if strategy_mode == "mean_reversion" else "",
             "qty":               qty,
-            "entry_time":        get_entry_time_from_orders(symbol),
+            "entry_time":        entry_time,
             "trailing_active":   trailing_active,
             "breakeven_active":  breakeven_active,
             "partial_tp_active": partial_tp_done,
@@ -1763,7 +1870,7 @@ def check_circuit_breaker() -> bool:
 # ── CICLO PRINCIPALE ──────────────────────────────────────────────────────────
 def scan_due(now: float, last_scan_ts: float) -> bool:
     """Mean-reversion: una sola scan per candela 4h, subito dopo la chiusura."""
-    if not MEAN_REV_MODE:
+    if not FOUR_HOUR_MODE:
         return now - last_scan_ts >= SCAN_INTERVAL_SEC
     bar_open = now - (now % BAR_SEC)
     since_close = now - bar_open
@@ -1801,7 +1908,7 @@ def main_loop() -> None:
                         log(f"[CLOSE] {sym} chiusa ~{pnl:+.1f}%")
                         if entry:
                             cancel_order(sym, entry.get("tp_order_id", ""))
-                        if MEAN_REV_MODE:
+                        if entry and entry.get("strategy_mode") in ("mean_reversion", "breakout"):
                             pass  # nessun cooldown: non presente nel backtest
                         elif pnl < 0:
                             _loss_streak += 1
@@ -1902,7 +2009,7 @@ def main_loop() -> None:
         entered = 0
         checked = 0
         reject_stats_scan = {}
-        scan_top_n = COINS_TOP_N if LIVE_STRATEGY_MODE == "mean_reversion" else TRADE_TOP_N
+        scan_top_n = COINS_TOP_N if FOUR_HOUR_MODE else TRADE_TOP_N
         for rank_idx, coin in enumerate(universe, start=1):
             if rank_idx > scan_top_n:
                 break
@@ -1918,7 +2025,7 @@ def main_loop() -> None:
 
             checked += 1
 
-            if LIVE_STRATEGY_MODE != "mean_reversion" and chg24h < MIN_ABS_24H_CHANGE:
+            if not FOUR_HOUR_MODE and chg24h < MIN_ABS_24H_CHANGE:
                 reject_stats_scan["chg24h_too_low"] = reject_stats_scan.get("chg24h_too_low", 0) + 1
                 continue
             # Segnale di anticipazione breakout
@@ -1927,21 +2034,37 @@ def main_loop() -> None:
             except Exception as exc:
                 log(f"[SIGNAL] {sym} errore calcolo segnale: {exc}")
                 continue
-            signal_source = "SIGNAL-MEAN-REV" if LIVE_STRATEGY_MODE == "mean_reversion" else "SIGNAL-ANTI"
+            signal_source = ("SIGNAL-BREAKOUT-4H" if BREAKOUT_MODE else
+                             "SIGNAL-MEAN-REV" if MEAN_REV_MODE else "SIGNAL-ANTI")
             if not signal:
                 time.sleep(0.05)
                 continue
 
+            if BREAKOUT_MODE and not signal_is_current(signal["candle_time"], time.time()):
+                reject_stats_scan["stale_signal"] = reject_stats_scan.get("stale_signal", 0) + 1
+                continue
+
             signal_key = f"{sym}:{signal.get('candle_time', '')}"
-            if MEAN_REV_MODE and signal_key in _used_signal_keys:
+            if FOUR_HOUR_MODE and signal_key in _used_signal_keys:
                 reject_stats_scan["signal_already_used"] = reject_stats_scan.get("signal_already_used", 0) + 1
                 continue
 
-            if MEAN_REV_MODE:
+            if BREAKOUT_MODE:
+                try:
+                    prior_execution = last_long_bot_execution(sym, _bybit_signed_get)
+                except Exception as exc:
+                    log(f"[ENTRY] {sym} verifica segnali precedenti fallita: {exc}")
+                    continue
+                if signal_already_executed(signal["candle_time"], prior_execution):
+                    reject_stats_scan["signal_already_used"] = reject_stats_scan.get("signal_already_used", 0) + 1
+                    continue
+
+            if FOUR_HOUR_MODE:
                 live_px = get_last_price(sym) or 0.0
                 live_r = live_px - signal["sl_price"]
                 if (live_px <= 0 or live_r <= 0
-                        or abs(live_px - signal["entry_price"]) > MAX_ENTRY_DRIFT_R * signal["r_dist"]):
+                        or abs(live_px - signal["entry_price"]) > MAX_ENTRY_DRIFT_R * signal["r_dist"]
+                        or (BREAKOUT_MODE and abs(live_px - signal["entry_price"]) > MAX_ENTRY_DRIFT_R * live_r)):
                     reject_stats_scan["entry_drift"] = reject_stats_scan.get("entry_drift", 0) + 1
                     continue
                 signal["entry_price"] = live_px
@@ -2004,10 +2127,12 @@ def main_loop() -> None:
             sl_pct = actual_r_dist / entry_px * 100
             set_position(sym, {
                 "entry_price":       entry_px,
+                "strategy_mode":     LIVE_STRATEGY_MODE,
                 "sl_price":          sl_price,
                 "r_dist":            actual_r_dist,
                 "orig_r_dist":       actual_r_dist,   # mai modificato: base per calcolo ratchet
-                "target_price":      entry_px + float(signal.get("rr_est", 1.1)) * actual_r_dist,
+                "initial_stop":      sl_price,
+                "target_price":      0.0 if BREAKOUT_MODE else entry_px + float(signal.get("rr_est", 1.1)) * actual_r_dist,
                 "max_hold_bars":     int(signal.get("max_hold_bars", 12)),
                 "tp_order_id":       "",
                 "qty":               qty,
@@ -2031,7 +2156,7 @@ def main_loop() -> None:
                 set_position(sym, pos_state)
 
             notify_telegram(
-                f"📈 ENTRY {sym} — Anticipation Breakout (1h)\n"
+                f"📈 ENTRY {sym} — {signal_source}\n"
                 f"Rank: #{rank_idx} | 24h: {chg24h:+.2f}% | Src: {signal_source}\n"
                 f"1h: {signal['chg_1h']:+.2f}% | 4h: {signal['chg_4h']:+.2f}% | RVOL: {signal['rvol']:.2f}\n"
                 f"Entry: {entry_px:.4f} | SL: {sl_price:.4f} ({sl_pct:.1f}%)\n"
@@ -2142,6 +2267,9 @@ if __name__ == "__main__":
     sync_alerted = False
     while not (recover_open_entries(
             side="Buy", position_idx=LONG_IDX, prefix="PB-L-",
+            get=_bybit_signed_get, post=_bybit_signed_post, sleep=time.sleep,
+            log=log, notify=notify_telegram) and recover_open_entries(
+            side="Buy", position_idx=LONG_IDX, prefix=BREAKOUT_PREFIX,
             get=_bybit_signed_get, post=_bybit_signed_post, sleep=time.sleep,
             log=log, notify=notify_telegram) and sync_positions_from_wallet()):
         if not sync_alerted:
