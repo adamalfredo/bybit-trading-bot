@@ -1,4 +1,5 @@
 .env
+/.vscode/mcp.json
 __pycache__/
 gspread-creds.json
 mnt/
