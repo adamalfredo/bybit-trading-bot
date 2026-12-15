@@ -1287,18 +1287,19 @@ def market_long(symbol: str, usdt_amount: float, stop_price: float) -> Optional[
 
     raw_qty     = Decimal(str(amount)) / Decimal(str(price))
     qty_aligned = (raw_qty // step_dec) * step_dec
-    if float(qty_aligned) < min_qty:
-        qty_aligned = Decimal(str(min_qty))
-
     bid = get_bid_price(symbol) or 0.0
+    limit_price = format_price_bybit(bid, info.get("price_step", 0.01)) if bid > 0 else ""
     qty_str = _format_qty_with_step(float(qty_aligned), qty_step)
-    if float(qty_str) <= 0:
+    check_price = min(Decimal(str(price)), Decimal(limit_price)) if limit_price else Decimal(str(price))
+    if (Decimal(qty_str) < Decimal(str(min_qty)) or
+            Decimal(qty_str) * check_price < Decimal(str(info.get("min_order_amt", 5.0)))):
+        log(f"[ORDER] {symbol}: quantità arrotondata sotto il minimo Bybit; ingresso saltato")
         return None
     return execute_entry(
         symbol=symbol, side="Buy", position_idx=LONG_IDX,
         prefix=breakout_prefix(format_price_bybit(stop_price, info.get("price_step", 0.01))) if BREAKOUT_MODE else "PB-L-",
         qty=qty_str, stop=format_price_bybit(stop_price, info.get("price_step", 0.01)),
-        limit_price=format_price_bybit(bid, info.get("price_step", 0.01)) if bid > 0 else "",
+        limit_price=limit_price,
         get=_bybit_signed_get, post=_bybit_signed_post, sleep=time.sleep,
         log=log, notify=notify_telegram,
     )

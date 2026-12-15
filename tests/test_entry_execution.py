@@ -186,6 +186,25 @@ def test_market_cancelled_without_fill_does_not_report_position():
     ) is None
 
 
+def test_minimum_order_rejection_does_not_wait_or_submit_fallback():
+    posts = []
+
+    def post(path, body):
+        posts.append((path, body))
+        return Response({"retCode": 110094, "retMsg": "Order does not meet minimum order value"})
+
+    def unexpected(*_args):
+        pytest.fail("a definitively rejected order must not be reconciled or retried")
+
+    assert execute_entry(
+        symbol="XMRUSDT", side="Sell", position_idx=2, prefix="PB-S-",
+        qty="0.01", stop="400", limit_price="350",
+        get=unexpected, post=post, sleep=unexpected, log=lambda _: None,
+        notify=lambda _: None,
+    ) is None
+    assert len(posts) == 1
+
+
 def test_recovery_cancels_only_own_entry_orders():
     posts = []
     open_orders = [

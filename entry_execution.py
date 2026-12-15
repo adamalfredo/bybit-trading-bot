@@ -9,7 +9,7 @@ from typing import Callable, Optional
 TERMINAL = {"Filled", "Cancelled", "Rejected", "Deactivated"}
 DEFINITE_REJECTIONS = {
     10001, 10003, 10004, 10005, 10006, 10007, 10010, 10028,
-    110007, 110125, 110126, 170137,
+    110007, 110094, 110125, 110126, 170137,
 }
 
 

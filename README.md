@@ -24,6 +24,8 @@ All'avvio i bot recuperano tutte le pagine delle posizioni Bybit prima di consen
 
 Gli ordini di ingresso includono uno stop su Bybit e un identificativo del bot. Un'esecuzione parziale fa richiedere la cancellazione del residuo; il fallback market parte solo dopo la conferma dello stato finale senza fill. Se lo stato resta incerto, il bot avvisa e sospende nuovi ingressi finché non è verificabile. Al riavvio annulla e riconcilia gli ordini di ingresso ancora aperti con il proprio identificativo, senza toccare quelli manuali. Un fill confermato viene registrato solo dopo aver verificato quantità e prezzo della posizione.
 
+Se la quantità arrotondata scende sotto i minimi Bybit, l'ingresso viene saltato senza aumentare la dimensione. Un rifiuto esplicito per valore minimo insufficiente viene registrato senza attendere la riconciliazione di un ordine non creato.
+
 ### Variabili d ambiente (identiche per entrambi i servizi)
 
 | Variabile | Descrizione |

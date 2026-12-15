@@ -70,6 +70,23 @@ def test_entry_passes_stop_to_reconciled_execution(bot_case, monkeypatch):
     assert calls[0]["side"] == side
 
 
+def test_entry_skips_notional_below_minimum_after_quantity_rounding(bot_case, monkeypatch):
+    bot, side, _ = bot_case
+    monkeypatch.setattr(bot, "get_last_price", lambda _symbol: 350)
+    monkeypatch.setattr(bot, "get_instrument_info", lambda _symbol: {
+        "qty_step": 0.01, "min_qty": 0.01, "price_step": 0.01, "min_order_amt": 5,
+    })
+    monkeypatch.setattr(bot, "get_usdt_balance", lambda: 1000)
+    monkeypatch.setattr(bot, "get_bid_price" if side == "Buy" else "get_ask_price",
+                        lambda _symbol: 350)
+    calls = []
+    monkeypatch.setattr(bot, "execute_entry", lambda **kwargs: calls.append(kwargs))
+    market = bot.market_long if side == "Buy" else bot.market_short
+
+    assert market("XMRUSDT", 6.5, 340 if side == "Buy" else 360) is None
+    assert not calls
+
+
 def test_restart_recovers_time_of_partially_filled_entry(bot_case, monkeypatch):
     bot, side, _ = bot_case
     prefix = "PB-L-" if side == "Buy" else "PB-S-"
